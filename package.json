@@ -1,0 +1,8 @@
+{
+  "name": "local-service-backend", "version": "2.0.0", "main": "server.js",
+  "scripts": { "start": "node server.js", "dev": "node --watch server.js", "seed": "node seed.js" },
+  "dependencies": {
+    "compression": "^1.7.4", "bcryptjs": "^2.4.3", "cors": "^2.8.5", "dotenv": "^16.4.5", "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2", "mongoose": "^8.5.1", "nodemailer": "^6.9.14"
+  }
+}
