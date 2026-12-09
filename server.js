@@ -17,7 +17,14 @@ app.use(express.static(dist, { setHeaders: (res, p) => p.includes('assets') && r
 const h = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 const fail = (msg, code = 400) => Object.assign(new Error(msg), { code });
 const sign = (u) => jwt.sign({ id: u._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
-const safe = (u) => ({ id: u._id, name: u.name, email: u.email, phone: u.phone, role: u.role });
+const safe = (u) => ({ id: u._id, name: u.name, email: u.email, phone: u.phone, role: u.role, district: u.district });
+const dayBounds = (str) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(str || ''));
+  if (!m) return null;
+  const start = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 0, 0, 0, 0));
+  const end = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 23, 59, 59, 999));
+  return { start, end };
+};
 const PHONE = /^[0-9+\- ]{10,15}$/;
 const EMAIL = /^\S+@\S+\.\S+$/;
 
@@ -68,19 +75,88 @@ app.get('/api/auth/me', auth(), (req, res) => res.json(safe(req.user)));
 // ---------- Public: categories and workers ----------
 app.get('/api/categories', h(async (req, res) => res.json(await Category.find().sort('name'))));
 
+app.get('/api/workers/stats', h(async (req, res) => {
+  const [totalWorkers, byDistrict, byCategory, totalCompleted] = await Promise.all([
+    User.countDocuments({ role: 'worker', active: true }),
+    User.aggregate([{ $match: { role: 'worker', active: true, district: { $ne: null } } }, { $group: { _id: '$district', n: { $sum: 1 } } }]),
+    User.aggregate([{ $match: { role: 'worker', active: true, category: { $ne: null } } }, { $group: { _id: '$category', n: { $sum: 1 } } }]),
+    Booking.countDocuments({ status: 'completed' }),
+  ]);
+  res.json({
+    totalWorkers,
+    totalCompleted,
+    byDistrict: Object.fromEntries(byDistrict.map((d) => [d._id, d.n])),
+    byCategory: Object.fromEntries(byCategory.map((c) => [String(c._id), c.n])),
+  });
+}));
+
 app.get('/api/workers', h(async (req, res) => {
-  const { district, category, q, minRating, sort } = req.query;
+  const { district, area, category, q, minRating, minPrice, maxPrice, minExp, date, timeSlot, sort } = req.query;
   const f = { role: 'worker', active: true };
   if (district) f.district = String(district);
+  if (area) {
+    const ar = new RegExp(String(area).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    f.area = ar;
+  }
   if (category) f.category = category;
   if (minRating) f.avgRating = { $gte: +minRating };
+  if (minExp) f.experience = { $gte: +minExp };
+  if (minPrice !== undefined && minPrice !== '' || maxPrice !== undefined && maxPrice !== '') {
+    f.price = {};
+    if (minPrice !== undefined && minPrice !== '') f.price.$gte = +minPrice;
+    if (maxPrice !== undefined && maxPrice !== '') f.price.$lte = +maxPrice;
+  }
   if (q) {
     const r = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    f.$or = [{ name: r }, { area: r }, { description: r }];
+    f.$or = [{ name: r }, { area: r }, { district: r }, { description: r }];
   }
-  const order = { price: 'price', rating: '-avgRating', experience: '-experience' }[sort] || '-avgRating';
-  res.json(await User.find(f).select('name district area experience price description avgRating ratingCount category').populate('category').sort(order).lean());
+  if (date) {
+    const bounds = dayBounds(date);
+    if (bounds) {
+      const bf = { date: { $gte: bounds.start, $lte: bounds.end }, status: { $in: ['accepted', 'on_the_way', 'working'] } };
+      if (timeSlot) {
+        bf.timeSlot = String(timeSlot);
+        const busyIds = await Booking.distinct('worker', bf);
+        if (busyIds.length) f._id = { $nin: busyIds };
+      } else {
+        const grouped = await Booking.aggregate([
+          { $match: bf },
+          { $group: { _id: '$worker', slots: { $addToSet: '$timeSlot' } } },
+          { $match: { 'slots.3': { $exists: true } } },
+        ]);
+        if (grouped.length) f._id = { $nin: grouped.map((g) => g._id) };
+      }
+    }
+  }
+  const orderMap = {
+    price: { price: 1, avgRating: -1 },
+    price_desc: { price: -1, avgRating: -1 },
+    rating: { avgRating: -1, ratingCount: -1 },
+    experience: { experience: -1, avgRating: -1 },
+    reviews: { ratingCount: -1, avgRating: -1 },
+  };
+  const order = orderMap[sort] || orderMap.rating;
+  const [workers, doneCounts] = await Promise.all([
+    User.find(f).select('name district area experience price description avgRating ratingCount category').populate('category').sort(order).lean(),
+    Booking.aggregate([{ $match: { status: 'completed' } }, { $group: { _id: '$worker', n: { $sum: 1 } } }]),
+  ]);
+  const doneMap = Object.fromEntries(doneCounts.map((c) => [String(c._id), c.n]));
+  res.json(workers.map((w) => ({ ...w, completedJobs: doneMap[String(w._id)] || 0 })));
 }));
+
+app.get('/api/workers/:id/availability', h(async (req, res) => {
+  const bounds = dayBounds(req.query.date);
+  if (!bounds) return res.json({ bookedSlots: [], pendingSlots: [] });
+  const list = await Booking.find({
+    worker: req.params.id,
+    date: { $gte: bounds.start, $lte: bounds.end },
+    status: { $in: ['pending', 'accepted', 'on_the_way', 'working'] },
+  }).select('timeSlot status').lean();
+  const bookedSlots = [...new Set(list.filter((b) => b.status !== 'pending').map((b) => b.timeSlot))];
+  const pendingSlots = [...new Set(list.filter((b) => b.status === 'pending').map((b) => b.timeSlot))];
+  res.json({ bookedSlots, pendingSlots });
+}));
+
 app.get('/api/workers/:id/reviews', h(async (req, res) =>
   res.json(await Review.find({ worker: req.params.id }).populate('user', 'name').sort('-createdAt'))));
 
@@ -161,12 +237,16 @@ app.delete('/api/admin/categories/:id', auth('admin'), h(async (req, res) => {
 }));
 
 app.get('/api/admin/overview', auth('admin'), h(async (req, res) => {
-  const [users, workers, bookings, groups] = await Promise.all([
+  const [users, workers, bookings, groups, rev] = await Promise.all([
     User.find({ role: 'user' }).select('-password').sort('-createdAt'),
     User.countDocuments({ role: 'worker' }), Booking.countDocuments(),
     Booking.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+    Booking.aggregate([{ $group: { _id: '$status', total: { $sum: '$price' } } }]),
   ]);
-  res.json({ users, workers, bookings, byStatus: Object.fromEntries(groups.map((g) => [g._id, g.n])) });
+  const revMap = Object.fromEntries(rev.map((r) => [r._id, r.total]));
+  const completedRevenue = revMap.completed || 0;
+  const pipelineRevenue = (revMap.accepted || 0) + (revMap.on_the_way || 0) + (revMap.working || 0) + (revMap.pending || 0);
+  res.json({ users, workers, bookings, completedRevenue, pipelineRevenue, byStatus: Object.fromEntries(groups.map((g) => [g._id, g.n])) });
 }));
 
 // ---------- Bookings ----------
@@ -196,12 +276,15 @@ app.post('/api/bookings', auth('user'), h(async (req, res) => {
   const worker = await User.findOne({ _id: workerId, role: 'worker', active: true });
   if (!worker) throw fail('Worker not available', 404);
   if (!date || !timeSlot || !address || !issue) throw fail('Date, time, address and issue are required');
-  const d = new Date(date);
+  const bounds = dayBounds(date);
+  const d = bounds ? bounds.start : new Date(date);
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  if (isNaN(d) || d < today) throw fail('Choose a date that is today or later');
-  if (await Booking.exists({ user: req.user._id, worker: worker._id, date: d, timeSlot, status: { $in: LIVE } }))
+  const todayUtc = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
+  if (isNaN(d) || d < todayUtc) throw fail('Choose a date that is today or later');
+  const dateFilter = bounds ? { $gte: bounds.start, $lte: bounds.end } : d;
+  if (await Booking.exists({ user: req.user._id, worker: worker._id, date: dateFilter, timeSlot, status: { $in: LIVE } }))
     throw fail('You already requested this worker for that slot');
-  if (await Booking.exists({ worker: worker._id, date: d, timeSlot, status: { $in: ['accepted', 'on_the_way', 'working'] } }))
+  if (await Booking.exists({ worker: worker._id, date: dateFilter, timeSlot, status: { $in: ['accepted', 'on_the_way', 'working'] } }))
     throw fail('This worker is already booked for that slot. Pick another time.');
   const b = await Booking.create({
     reference: 'LSB-' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 90 + 10),
@@ -292,7 +375,7 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
-mongoose.connect(process.env.MONGO_URI)
+mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 60000, connectTimeoutMS: 60000, family: 4 })
   .then(async () => {
     // give older workers a district based on their area
     for (const [area, district] of [['Coimbatore', 'Coimbatore'], ['Pollachi', 'Coimbatore'], ['Chennai', 'Chennai'], ['Madurai', 'Madurai'], ['Salem', 'Salem']])
