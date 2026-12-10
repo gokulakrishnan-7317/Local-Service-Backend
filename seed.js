@@ -4,7 +4,11 @@ const bcrypt = require('bcryptjs');
   const { User, Category, Booking } = require('./models');
 
 (async () => {
-  await mongoose.connect(process.env.MONGO_URI);
+  if (!process.env.MONGO_URI) {
+    console.error('MongoDB connection failed: MONGO_URI is not set.');
+    process.exit(1);
+  }
+  await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 30000, connectTimeoutMS: 30000, family: 4 });
   // remove legacy collection/invalid data without deleting admin@local.com
   await mongoose.connection.collection('services').drop().catch(() => {});
   await Booking.deleteMany({ worker: { $exists: false } });
