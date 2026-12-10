@@ -379,22 +379,26 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
-if (!process.env.MONGO_URI) {
-  console.error('MongoDB connection failed: MONGO_URI is not set in environment variables.');
-  process.exit(1);
+if (require.main === module) {
+  if (!process.env.MONGO_URI) {
+    console.error('MongoDB connection failed: MONGO_URI is not set in environment variables.');
+    process.exit(1);
+  }
+
+  mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 30000, connectTimeoutMS: 30000, family: 4 })
+    .then(async () => {
+      // give older workers a district based on their area
+      for (const [area, district] of [['Coimbatore', 'Coimbatore'], ['Pollachi', 'Coimbatore'], ['Chennai', 'Chennai'], ['Madurai', 'Madurai'], ['Salem', 'Salem']])
+        await User.updateMany({ role: 'worker', district: null, area: new RegExp(area, 'i') }, { district });
+    })
+    .then(() => app.listen(PORT, () => console.log(`API on port ${PORT}, MongoDB connected`)))
+    .catch((e) => {
+      console.error('MongoDB connection failed:', e.message);
+      if (e.name === 'MongooseServerSelectionError') {
+        console.error('Hint: Check MONGO_URI and ensure your IP (or 0.0.0.0/0 for cloud hosts) is allowed in MongoDB Atlas Network Access.');
+      }
+      process.exit(1);
+    });
 }
 
-mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 30000, connectTimeoutMS: 30000, family: 4 })
-  .then(async () => {
-    // give older workers a district based on their area
-    for (const [area, district] of [['Coimbatore', 'Coimbatore'], ['Pollachi', 'Coimbatore'], ['Chennai', 'Chennai'], ['Madurai', 'Madurai'], ['Salem', 'Salem']])
-      await User.updateMany({ role: 'worker', district: null, area: new RegExp(area, 'i') }, { district });
-  })
-  .then(() => app.listen(PORT, () => console.log(`API on port ${PORT}, MongoDB connected`)))
-  .catch((e) => {
-    console.error('MongoDB connection failed:', e.message);
-    if (e.name === 'MongooseServerSelectionError') {
-      console.error('Hint: Check MONGO_URI and ensure your IP (or 0.0.0.0/0 for cloud hosts) is allowed in MongoDB Atlas Network Access.');
-    }
-    process.exit(1);
-  });
+module.exports = { app, dayBounds, safe, view, sign };

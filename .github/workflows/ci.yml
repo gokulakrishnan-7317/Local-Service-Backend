@@ -30,3 +30,6 @@ jobs:
           node --check server.js
           node --check models.js
           node --check seed.js
+
+      - name: Run tests
+        run: npm test
